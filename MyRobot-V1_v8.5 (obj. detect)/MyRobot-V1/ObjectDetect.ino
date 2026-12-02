@@ -56,8 +56,13 @@ const float OD_CLUSTER_JUMP_CM  = 8.0;    // neighbouring readings further apart
 const int   OD_MIN_SAMPLES      = 4;      // an object must show up in at least this many neighbouring readings (4 x 2 deg = 8 deg)
 const float OD_MIN_WIDTH_MM     = 100.0;   // narrower than this = noise
 const float OD_MAX_WIDTH_MM     = 700.0;  // wider than this = a wall, not an object                                    TUNE
-// The ultrasonic beam is a cone (~15 deg), so every object looks a little wider than it is. That is fine: it is the
-// same for all objects, and only the ORDER of the sizes matters.
+
+// --- Merging pieces of one object (flat faces only echo when seen head-on, so one object often shows up as pieces) ---
+const float OD_MERGE_GAP_MM  = 350.0;   // pieces separated by a dead gap narrower than this (mm, at that distance) are ONE object.
+                                        // ~ one face width of the hexagon (25-29 cm) plus margin.                       TUNE
+const float OD_MERGE_DIST_CM = 20.0;    // ... but only if their distances differ by less than this
+const float OD_BEAM_DEG      = 8.0;     // the sonar cone makes every object look this many degrees wider. Subtracted before
+                                        // computing width, so near and far objects compare fairly. 0 = off.               TUNE
 
 // --- Choosing between objects ---
 const float OD_DIST_WEIGHT = 0.0;         // mm of "width" an object loses per mm of distance. 0 = pick purely by (estimated) width.
@@ -81,7 +86,7 @@ const unsigned long OD_APPROACH_INTERVAL_MS = 60;
 // --- Final touch: creep in at the slowest speed until the robot's nose just touches the object ---
 // The ultrasonic sensor is blind inside ~4 cm, so the last bit is driven by the wheel encoders, not the sensor: from the
 // reading at OD_STOP_CM, travel (reading - OD_TOUCH_READING_CM). It also stops if the wheels stall (= it has met the object).
-const float OD_TOUCH_READING_CM = 2.0;    // what the front sensor would read with the robot's nose touching the object
+const float OD_TOUCH_READING_CM = 1.0;    // what the front sensor would read with the robot's nose touching the object
                                           // (= distance from the sensor face back to the front of the robot).
                                           // TUNE: stops short of the object -> lower it; pushes into it -> raise it.
 const unsigned long OD_TOUCH_TIMEOUT_MS = 3000;   // safety: never creep longer than this
@@ -90,7 +95,7 @@ const unsigned long OD_STALL_MS         = 250;    // stall check window
 const float OD_STALL_MM         = 3.0;    // moved less than this in OD_STALL_MS = stalled against the object -> stop
 
 // --- Nothing found: creep forward and sweep again ---
-const float OD_ADVANCE_MM       = 200.0;  // drive this far straight ahead when a sweep finds nothing (and before the first sweep, see below)
+const float OD_ADVANCE_MM       = 300.0;  // drive this far straight ahead when a sweep finds nothing (and before the first sweep, see below)
 const bool  OD_ADVANCE_FIRST    = true;   // true = drive OD_ADVANCE_MM forward BEFORE the first sweep when object detection starts
 const int   OD_MAX_ADVANCES     = 5;      // ... at most this many times in a row (5 x 20 cm = 1 m), then give up   TUNE
 const float OD_ADVANCE_MIN_FRONT_CM = 30.0;   // stop the advance early if something is closer than this straight ahead
@@ -180,60 +185,93 @@ bool odValid(float d) {
     return d >= OD_MIN_RANGE_CM && d <= OD_MAX_RANGE_CM;
 }
 
+bool  odFound     = false;     // set by odConsider()
+float odBestScore = -1e9f;
+
+/** Rate one finished object (readings start..end of the sweep) and remember it if it is the best so far. */
+void odConsider(int start, int end, float sumCm, int nValid) {
+    float distCm  = sumCm / nValid;                                           // mean distance of the readings that DID echo
+    float spanDeg = (end - start + 1) * OD_STEP_DEG - OD_BEAM_DEG;            // whole angle it covers, dead gaps included
+    float widthMm = (spanDeg > 0.0f) ? 2.0f * distCm * 10.0f * tanf(0.5f * spanDeg * DEG_TO_RAD) : 0.0f;
+    float bearing = -OD_SWEEP_HALF_DEG + 0.5f * (start + end) * OD_STEP_DEG;  // centre of the whole span
+    bool  clipped = (start == 0 || end == OD_N - 1);                          // touches the sweep edge: real width is larger
+
+    bool  ok    = (nValid >= OD_MIN_SAMPLES) && widthMm >= OD_MIN_WIDTH_MM && widthMm <= OD_MAX_WIDTH_MM;
+    float score = widthMm - OD_DIST_WEIGHT * distCm * 10.0f;
+
+    Serial.print("object bearing="); Serial.print(bearing);
+    Serial.print(" dist=");          Serial.print(distCm);
+    Serial.print(" width=");         Serial.print(widthMm);
+    Serial.print(" n=");             Serial.print(nValid);
+    Serial.print(" span=");          Serial.print(start); Serial.print('-'); Serial.print(end);
+    if (clipped) Serial.print(" CLIPPED");
+    Serial.print(ok ? " score=" : " (ignored) score=");
+    Serial.println(score);
+
+    if (ok && score > odBestScore) {
+        odBestScore     = score;
+        odTargetBearing = bearing;
+        odTargetCm      = distCm;
+        odFound         = true;
+    }
+}
+
 /**
  * Group the sweep into objects and choose the best one.
+ * Runs of readings at similar distances form a piece. Two pieces separated only by a short dead gap (no echo, e.g. a flat
+ * face turned away from the sensor) at a similar distance are merged into ONE object.
  * @return true if a target was chosen (odTargetBearing / odTargetCm are set)
  */
 bool odChooseTarget() {
-    bool  found     = false;
-    float bestScore = -1e9f;
-    int i = 0;
+    odFound     = false;
+    odBestScore = -1e9f;
 
     Serial.print("scan(cm)=");
     for (int k = 0; k < OD_N; k++) { Serial.print((int)odScan[k]); Serial.print(k < OD_N - 1 ? ',' : '\n'); }
 
+    bool  have = false;                 // an object is being built
+    int   cs = 0, ce = 0, cn = 0;       // its first reading, last reading, number of valid readings
+    float csum = 0;                     // sum of its valid distances
+    int   i = 0;
+
     while (i < OD_N) {
         if (!odValid(odScan[i])) { i++; continue; }
 
-        // Grow a cluster while the next reading is valid and at about the same distance
+        // One piece: consecutive valid readings at about the same distance
         int   start = i, j = i;
         float sum = odScan[i];
         while (j + 1 < OD_N && odValid(odScan[j + 1]) && fabsf(odScan[j + 1] - odScan[j]) <= OD_CLUSTER_JUMP_CM) {
             j++;
             sum += odScan[j];
         }
-        int   count   = j - start + 1;
-        float distCm  = sum / count;
-        float spanDeg = count * OD_STEP_DEG;                                  // angle this object covers
-        float widthMm = 2.0f * distCm * 10.0f * tanf(0.5f * spanDeg * DEG_TO_RAD);
-        float bearing = -OD_SWEEP_HALF_DEG + 0.5f * (start + j) * OD_STEP_DEG;   // centre of the cluster
+        int count = j - start + 1;
 
-        bool ok = (count >= OD_MIN_SAMPLES) && widthMm >= OD_MIN_WIDTH_MM && widthMm <= OD_MAX_WIDTH_MM;
-        float score = widthMm - OD_DIST_WEIGHT * distCm * 10.0f;
-
-        Serial.print("object bearing="); Serial.print(bearing);
-        Serial.print(" dist=");          Serial.print(distCm);
-        Serial.print(" width=");         Serial.print(widthMm);
-        Serial.print(" n=");             Serial.print(count);
-        Serial.print(ok ? " score=" : " (ignored) score=");
-        Serial.println(score);
-
-        if (ok && score > bestScore) {
-            bestScore = score;
-            odTargetBearing = bearing;
-            odTargetCm = distCm;
-            found = true;
+        if (have) {
+            int   gapSamples = start - ce - 1;                                  // readings with no echo between the two pieces
+            float gapDeg     = gapSamples * OD_STEP_DEG;
+            float prevCm     = csum / cn;
+            float gapMm      = 2.0f * prevCm * 10.0f * tanf(0.5f * gapDeg * DEG_TO_RAD);
+            float distDiff   = fabsf(prevCm - sum / count);
+            // gapSamples > 0: a real dropout, not a depth step (an object in front of a wall must stay separate)
+            if (gapSamples > 0 && gapMm <= OD_MERGE_GAP_MM && distDiff <= OD_MERGE_DIST_CM) {
+                ce = j;  csum += sum;  cn += count;                             // same object: extend it
+                i = j + 1;
+                continue;
+            }
+            odConsider(cs, ce, csum, cn);                                       // different object: finish the previous one
         }
+        cs = start;  ce = j;  csum = sum;  cn = count;  have = true;
         i = j + 1;
     }
+    if (have) odConsider(cs, ce, csum, cn);
 
-    if (found) {
+    if (odFound) {
         Serial.print("target bearing="); Serial.print(odTargetBearing);
         Serial.print(" dist=");          Serial.println(odTargetCm);
     } else {
         Serial.println("no object found");
     }
-    return found;
+    return odFound;
 }
 
 // ---------------------------------------------------------------------
@@ -449,15 +487,24 @@ int objectDetect(float speed) {
         float travelCm = travelledMm() / 10.0f;
         float remainCm = odTargetCm - travelCm;               // where the sweep says the object still is
 
-        // Arrived
+        // Arrived (the sensor sees it close)
         if (front > 0 && front <= OD_STOP_CM) {
             odBeginTouch(front);
             return OD_RUNNING;
         }
 
-        // Is the object still ahead of us? (reading much farther than expected, or no echo, several times in a row)
-        bool off = (front < 0) || (front > remainCm + OD_LOST_MARGIN_CM);
-        if (off) odLost++; else odLost = 0;
+        // No echo (a face turned away from the sensor) but dead reckoning says we are there: do the final creep anyway.
+        // The stall check in OD_TOUCH stops the robot when it meets the object.
+        if (front < 0 && remainCm <= OD_STOP_CM) {
+            odBeginTouch(fmaxf(remainCm, OD_TOUCH_READING_CM + 2.0f));
+            return OD_RUNNING;
+        }
+
+        // Is the object still ahead of us? Only a real echo much farther than expected counts as "not here".
+        // No echo says nothing (it is normal for faceted objects); the overshoot check below covers a truly missing object.
+        if (front > 0) {
+            if (front > remainCm + OD_LOST_MARGIN_CM) odLost++; else odLost = 0;
+        }
         if (odLost >= OD_LOST_COUNT || travelCm > odTargetCm + OD_OVERSHOOT_CM) {
             stopRobot();
             Serial.println("object detect: object not where expected");
@@ -465,11 +512,13 @@ int objectDetect(float speed) {
             return (odState == OD_FAIL) ? OD_FAILED : OD_RUNNING;
         }
 
-        // Slow down smoothly: full speed at OD_SLOW_CM, V_MIN_MMS at OD_STOP_CM
+        // Slow down smoothly: full speed at OD_SLOW_CM, V_MIN_MMS at OD_STOP_CM.
+        // Without an echo, use the dead-reckoned distance so the robot still slows down.
         float top = fmaxf(speed, V_MIN_MMS);
+        float ref = (front > 0) ? front : remainCm;
         float s = top;
-        if (front > 0 && front < OD_SLOW_CM) {
-            float frac = constrain((front - OD_STOP_CM) / (OD_SLOW_CM - OD_STOP_CM), 0.0f, 1.0f);
+        if (ref < OD_SLOW_CM) {
+            float frac = constrain((ref - OD_STOP_CM) / (OD_SLOW_CM - OD_STOP_CM), 0.0f, 1.0f);
             s = V_MIN_MMS + (top - V_MIN_MMS) * frac;
         }
         driveStraight(s, +1);
