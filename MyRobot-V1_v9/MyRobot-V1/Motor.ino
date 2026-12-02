@@ -231,6 +231,26 @@ int   wfNearStreak = 0;          // consecutive good wall readings (a stray echo
 float outsideFwdMm = 0;          // how far to drive past the corner before turning (computed when the wall is lost)
 float wfSettleMm = 0;            // gentle-steering distance after a corner ends (0 = not settling)
 
+// --- Wall-follow unstuck recovery ---
+const float         WF_FRONT_STUCK_CM    = 4.0;  // front wall closer than this counts as blocked in front
+const int           WF_FRONT_STUCK_HITS  = 5;     // consecutive checks (~180 ms at 60 ms interval) before backing up
+int                 wfFrontStuckHits     = 0;
+const unsigned long WF_STUCK_CHECK_MS    = 350;   // how often to check if commanded motion produced real travel
+const float         WF_STUCK_MIN_MM      = 4.0;   // minimum |odoDist| change per check window before counting as stuck
+const int           WF_STUCK_MAX_HITS    = 2;     // consecutive stuck windows (~700 ms) before triggering recovery
+const float         WF_UNSTUCK_BACK_MM   = 80.0;  // distance to back up away from an obstacle/corner
+const float         WF_UNSTUCK_TURN_DEG  = 35.0;  // spin left (away from right wall) after backing up
+const unsigned long WF_UNSTUCK_BACK_MS   = 1500;  // safety timeout for backing up
+const unsigned long WF_UNSTUCK_TURN_MS   = 2000;  // safety timeout for turning away
+const unsigned long WF_STUCK_GRACE_MS    = 800;   // ignore stall checks right after a recovery or state change
+
+const int WF_UNSTUCK_BACK = 5, WF_UNSTUCK_TURN = 6;
+
+float         wfStuckMarkDist   = 0;
+unsigned long wfStuckLastCheck  = 0;
+int           wfStuckHits       = 0;
+unsigned long wfStuckGraceUntil = 0;
+
 // Known maze path: first right turn, continue straight through the right opening,
 // then return to ordinary right-wall following for the gradual final corner.
 bool mazeRouteEnabled = true;
@@ -294,6 +314,15 @@ void followMe(float maxSpeed) {
 
 /** @brief Call when wall following starts; the next readings set the target. */
 void resetWallFollow() {
+    wfFrontStuckHits = 0;
+    wfSettleMm = 0;
+    wfLost     = false;
+    wfNearStreak = 0;
+    wfFoundCount = 0;
+    wfStuckMarkDist = odoDist;
+    wfStuckLastCheck = millis();
+    wfStuckHits = 0;
+    wfStuckGraceUntil = millis() + WF_STUCK_GRACE_MS;
     wallTarget = -1;
     wfFiltered = -1;
     wfRate     = 0;
@@ -355,6 +384,29 @@ void straightFollow(float speed) {
 
     float front = readDistanceCm(trigF, echoF);
     float d     = readDistanceCm(trigR, echoR);
+
+    // Front-wall stuck check (when not already in unstuck recovery)
+    if (wfState != WF_UNSTUCK_BACK && wfState != WF_UNSTUCK_TURN) {
+        if (now < wfStuckGraceUntil) {
+            wfFrontStuckHits = 0;
+        } else if (front > 0 && front <= WF_FRONT_STUCK_CM) {
+            wfFrontStuckHits++;
+            if (wfFrontStuckHits >= WF_FRONT_STUCK_HITS) {
+                wfFrontStuckHits = 0;
+                wfStuckHits = 0;
+                stopRobot();
+                wfState = WF_UNSTUCK_BACK;
+                wfStateStart = now;
+                markMotion();
+                resetStraight();
+                Serial.println("WF unstuck: wall in front, backing up");
+                driveBackward(fmaxf(speed, V_MIN_MMS));
+                return;
+            }
+        } else {
+            wfFrontStuckHits = 0;
+        }
+    }
 
     // Stop / slow-down distances grow with how fast we are ACTUALLY going (encoder speed), so a faster robot reacts earlier.
     // (Spinning in place averages to ~0, so corner turns use the base distances.)
@@ -437,6 +489,41 @@ void straightFollow(float speed) {
     }
 
     // ---------------- Corner states ----------------
+
+    // ---------------- Unstuck recovery states ----------------
+    if (wfState == WF_UNSTUCK_BACK) {
+        if (travelledMm() >= WF_UNSTUCK_BACK_MM || now - wfStateStart > WF_UNSTUCK_BACK_MS) {
+            stopRobot();
+            wfState = WF_UNSTUCK_TURN;
+            wfStateStart = now;
+            markMotion();
+            Serial.println("WF unstuck: spinning left away from wall");
+            spinLeft(CORNER_SPIN_MMS);
+        } else {
+            driveBackward(fmaxf(speed, V_MIN_MMS));
+        }
+        return;
+    }
+
+    if (wfState == WF_UNSTUCK_TURN) {
+        if (turnedDeg() >= WF_UNSTUCK_TURN_DEG || now - wfStateStart > WF_UNSTUCK_TURN_MS) {
+            stopRobot();
+            routeCrossing = false;
+            routeCrossFoundCount = 0;
+            routeCrossOpenCount = 0;
+            wfStuckHits = 0;
+            wfFrontStuckHits = 0;
+            wfStuckMarkDist = odoDist;
+            wfStuckLastCheck = now;
+            wfStuckGraceUntil = now + WF_STUCK_GRACE_MS;
+            enterWallState(WF_FOLLOW);
+            Serial.println("WF unstuck: resuming wall follow");
+        } else {
+            spinLeft(CORNER_SPIN_MMS);
+        }
+        return;
+    }
+
     if (wfState == WF_OUTSIDE_FWD) {
         if (travelledMm() >= outsideFwdMm || now - wfStateStart > OUTSIDE_FWD_TIMEOUT_MS) {
             if (mazeRouteEnabled && routeStage == 0) {
@@ -489,6 +576,36 @@ void straightFollow(float speed) {
         } else {
             driveStraight(speed, +1);
             return;
+        }
+    }
+
+    // 1. Stuck detector (once wall target is captured and outside recovery states)
+    if (wallTarget >= 0) {
+        if (now < wfStuckGraceUntil) {
+            wfStuckMarkDist = odoDist;
+            wfStuckLastCheck = now;
+            wfStuckHits = 0;
+        } else if (now - wfStuckLastCheck >= WF_STUCK_CHECK_MS) {
+            float moved = fabsf(odoDist - wfStuckMarkDist);
+            wfStuckMarkDist = odoDist;
+            wfStuckLastCheck = now;
+
+            if (moved < WF_STUCK_MIN_MM) {
+                wfStuckHits++;
+                if (wfStuckHits >= WF_STUCK_MAX_HITS) {
+                    stopRobot();
+                    wfState = WF_UNSTUCK_BACK;
+                    wfStateStart = now;
+                    wfStuckHits = 0;
+                    markMotion();
+                    resetStraight();
+                    Serial.println("WF unstuck: motion stalled, backing up");
+                    driveBackward(fmaxf(speed, V_MIN_MMS));
+                    return;
+                }
+            } else {
+                wfStuckHits = 0;
+            }
         }
     }
 
